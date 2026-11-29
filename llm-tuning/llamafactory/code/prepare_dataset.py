@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 from math import ceil
 from pathlib import Path
 
@@ -7,43 +8,6 @@ from llamafactory.data import get_template_and_fix_tokenizer
 from llamafactory.hparams import DataArguments, ModelArguments
 from llamafactory.model import load_tokenizer
 
-
-def read_rows(path):
-    with path.open(encoding="utf-8-sig") as source:
-        if path.suffix.lower() == ".jsonl":
-            for line_number, line in enumerate(source, start=1):
-                if line.strip():
-                    try:
-                        yield line_number, json.loads(line)
-                    except json.JSONDecodeError as exc:
-                        raise ValueError(f"Invalid JSON on line {line_number}") from exc
-        else:
-            rows = json.load(source)
-            if not isinstance(rows, list):
-                raise ValueError("A JSON input file must contain an array of records.")
-            yield from enumerate(rows, start=1)
-
-
-def convert(row, args):
-    if not isinstance(row, dict):
-        raise ValueError("Expected a JSON object.")
-
-    instruction = (
-        row[args.instruction_field] if args.instruction_field else args.default_instruction
-    )
-    input_text = row[args.input_field] if args.input_field else ""
-    output = row[args.output_field]
-
-    if isinstance(output, (dict, list)):
-        output = json.dumps(output, ensure_ascii=False, allow_nan=False)
-    if not isinstance(instruction, str) or not instruction.strip():
-        raise ValueError("Instruction must be a nonempty string.")
-    if not isinstance(input_text, str):
-        raise ValueError("Input must be a string.")
-    if not isinstance(output, str) or not output.strip():
-        raise ValueError("Output must be a nonempty string, JSON object, or JSON array.")
-
-    return {"instruction": instruction, "input": input_text, "output": output}
 
 
 def token_lengths(row, tokenizer, processor, template):
@@ -74,83 +38,238 @@ def summarize(lengths):
     }
 
 
+def read_records(path):
+    with path.open(encoding="utf-8-sig") as file:
+        if path.suffix.lower() == ".jsonl":
+            rows = [json.loads(line) for line in file if line.strip()]
+        else:
+            rows = json.load(file)
+
+    if not isinstance(rows, list) or not rows:
+        raise ValueError(f"{path.name}: expected a nonempty JSON array or JSONL file.")
+    return rows
+
+
 def write_json(path, value):
-    with path.open("x", encoding="utf-8") as output:
-        json.dump(value, output, ensure_ascii=False, indent=2)
-        output.write("\n")
+    with path.open("x", encoding="utf-8") as file:
+        json.dump(value, file, ensure_ascii=False, allow_nan=False, indent=2)
+        file.write("\n")
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--source", type=Path, required=True)
-    parser.add_argument("--destination", type=Path, required=True)
-    parser.add_argument("--instruction-field", required=True)
-    parser.add_argument("--input-field", required=True)
-    parser.add_argument("--output-field", required=True)
-    parser.add_argument("--default-instruction", required=True)
-    parser.add_argument("--model", required=True)
-    parser.add_argument("--template", required=True)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--cutoff", type=int, required=True)
-    parser.add_argument("--limit", type=int)
-    args = parser.parse_args()
-
-    if args.cutoff < 1 or (args.limit is not None and args.limit < 1):
-        parser.error("--cutoff and --limit must be positive.")
-
-    model_args = ModelArguments(
-        model_name_or_path=args.model,
-        model_revision=args.revision,
-    )
-    tokenizer_bundle = load_tokenizer(model_args)
-    tokenizer = tokenizer_bundle["tokenizer"]
-    processor = tokenizer_bundle["processor"]
+def check_model_lengths(prepared_dir, model, template_name, cutoff, revision="main",
+                        splits=("train", "validation")):
+    bundle = load_tokenizer(ModelArguments(
+        model_name_or_path=model,
+        model_revision=revision,
+    ))
+    tokenizer = bundle["tokenizer"]
     template = get_template_and_fix_tokenizer(
-        tokenizer, DataArguments(template=args.template, cutoff_len=args.cutoff)
+        tokenizer, DataArguments(template=template_name, cutoff_len=cutoff)
     )
 
-    rows, totals, responses, over_cutoff = [], [], [], []
-    for number, raw in read_rows(args.source):
-        try:
-            row = convert(raw, args)
-        except (KeyError, ValueError) as exc:
-            raise SystemExit(f"Record {number}: {exc}") from exc
+    split_reports = {}
+    for split in splits:
+        totals, responses, over = [], [], []
+        for number, row in enumerate(
+            read_records(prepared_dir / f"{split}.json"), start=1
+        ):
+            total, response = token_lengths(
+                row, tokenizer, bundle["processor"], template
+            )
+            totals.append(total)
+            responses.append(response)
+            if total > cutoff:
+                over.append({"record": number, "tokens": total})
 
-        total, response = token_lengths(row, tokenizer, processor, template)
-        rows.append(row)
-        totals.append(total)
-        responses.append(response)
-        if total > args.cutoff:
-            over_cutoff.append({"record": number, "tokens": total})
-        if args.limit is not None and len(rows) >= args.limit:
-            break
-
-    if not rows:
-        raise SystemExit("No training rows found.")
+        split_reports[split] = {
+            "rows": len(totals),
+            "sequence_tokens": summarize(totals),
+            "response_tokens": summarize(responses),
+            "over_cutoff": len(over),
+            "first_20_over_cutoff": over[:20],
+        }
+        print(
+            f"{split}: max={max(totals)}, p99={split_reports[split]['sequence_tokens']['p99']}, "
+            f"over {cutoff}={len(over)}/{len(totals)}"
+        )
 
     report = {
-        "model": args.model,
-        "model_revision": args.revision,
-        "template": args.template,
-        "rows": len(rows),
-        "cutoff": args.cutoff,
-        "sequence_tokens": summarize(totals),
-        "response_tokens": summarize(responses),
-        "over_cutoff": len(over_cutoff),
-        "first_20_over_cutoff": over_cutoff[:20],
+        "model": model,
+        "revision": revision,
+        "template": template_name,
+        "cutoff": cutoff,
+        "splits": split_reports,
     }
-    args.destination.mkdir(parents=True, exist_ok=False)
-    write_json(args.destination / "train.json", rows)
-    write_json(args.destination / "dataset_info.json", {
-        "annotation_train": {
-            "file_name": "train.json",
+    model_name = Path(model).name
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    report_path = prepared_dir / f"lengths-{model_name}-{stamp}.json"
+    write_json(report_path, report)
+    print(f"Report saved to {report_path}")
+    return report
+
+
+def show_samples(prepared_dir, split="train", per_group=2, seed=42):
+    groups = {"With annotations": [], "Empty annotations": []}
+
+    for number, row in enumerate(
+        read_records(prepared_dir / f"{split}.json"), start=1
+    ):
+        answer = json.loads(row["output"])
+        group = "With annotations" if answer["annotations"] else "Empty annotations"
+        groups[group].append((number, row, answer))
+
+    rng = random.Random(seed)
+    for group, rows in groups.items():
+        print(f"\n{split} · {group} · {len(rows)} total")
+        for number, row, answer in rng.sample(rows, min(per_group, len(rows))):
+            print(f"\nRecord {number}")
+            print("USER MESSAGE")
+            print(row["instruction"] + "\n" + row["input"])
+            print("\nASSISTANT ANSWER")
+            print(json.dumps(answer, ensure_ascii=False, indent=2))
+
+
+
+def load_prompt_files(instruction_path, categories_path):
+    template = instruction_path.read_text(encoding="utf-8-sig").strip()
+    categories = categories_path.read_text(encoding="utf-8-sig").strip()
+
+    if not categories:
+        raise ValueError(f"Harm-category file is empty: {categories_path}")
+
+    for placeholder in ("{categories}", "{text}"):
+        if template.count(placeholder) != 1:
+            raise ValueError(
+                f"{instruction_path.name} must contain exactly one {placeholder}."
+            )
+
+    return template, categories
+
+
+def render_prompt(template, categories, content):
+    replacements = {"categories": categories, "text": content}
+    return re.sub(
+        r"\{(categories|text)\}",
+        lambda match: replacements[match.group(1)],
+        template,
+    )
+
+
+def convert_split(path, template, categories):
+    examples = []
+    positives = 0
+    mismatch_count = 0
+    first_mismatches = []
+
+    for row_number, record in enumerate(read_records(path), start=1):
+        location = f"{path.name}, record {row_number}"
+        if not isinstance(record, dict):
+            raise ValueError(f"{location}: expected an object.")
+
+        content = record.get("content")
+        results = record.get("results")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"{location}: content must be nonempty text.")
+        if not isinstance(results, list):
+            raise ValueError(f"{location}: results must be a list.")
+
+        ordered_annotations = []
+        for result_number, result in enumerate(results, start=1):
+            span_location = f"{location}, result {result_number}"
+            value = result.get("value") if isinstance(result, dict) else None
+            if not isinstance(value, dict):
+                raise ValueError(f"{span_location}: expected a value object.")
+
+            start = value.get("start")
+            end = value.get("end")
+            text = value.get("text")
+            mapped_categories = value.get("mapped_category")
+            if (
+                not isinstance(mapped_categories, list)
+                or not mapped_categories
+                or any(
+                    not isinstance(category, str) or not category.strip()
+                    for category in mapped_categories
+                )
+            ):
+                raise ValueError(
+                    f"{span_location}: mapped_category must be a nonempty "
+                    "list of category names."
+                )
+
+            if type(start) is not int or type(end) is not int or not 0 <= start < end:
+                raise ValueError(f"{span_location}: invalid start or end offset.")
+            if not isinstance(text, str) or not text or text not in content:
+                raise ValueError(f"{span_location}: span text must occur exactly in content.")
+
+            if end > len(content) or content[start:end] != text:
+                mismatch_count += 1
+                if len(first_mismatches) < 20:
+                    first_mismatches.append({
+                        "record": row_number,
+                        "result": result_number,
+                    })
+
+            ordered_annotations.append((start, {
+                "text": text,
+                "annotation_type": mapped_categories,
+            }))
+
+        ordered_annotations.sort(key=lambda item: item[0])
+        annotations = [annotation for _, annotation in ordered_annotations]
+        positives += bool(annotations)
+
+        if "id" not in record or record["id"] is None:
+            raise ValueError(f"{location}: missing source id.")
+        
+        examples.append({
+            "id": record["id"],
+            "instruction": render_prompt(template, categories, content),
+            "input": "",
+            "output": json.dumps(
+                {"annotations": annotations},
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+        })
+
+    return examples, {
+        "rows": len(examples),
+        "with_annotations": positives,
+        "with_empty_annotations": len(examples) - positives,
+        "offset_mismatch_count": mismatch_count,
+        "first_20_offset_mismatches": first_mismatches,
+    }
+
+
+def prepare_splits(sources, destination, instruction_path, categories_path):
+    template, categories = load_prompt_files(instruction_path, categories_path)
+    converted = {}
+    checks = {}
+    registry = {}
+
+    for split, source in sources.items():
+        converted[split], checks[split] = convert_split(source, template, categories)
+        registry[f"annotation_{split}"] = {
+            "file_name": f"{split}.json",
             "formatting": "alpaca",
-            "columns": {"prompt": "instruction", "query": "input", "response": "output"},
+            "columns": {
+                "prompt": "instruction",
+                "query": "input",
+                "response": "output",
+            },
         }
-    })
-    write_json(args.destination / "length_report.json", report)
-    print(json.dumps(report, indent=2))
 
+    destination.mkdir(parents=True, exist_ok=False)
+    for split, rows in converted.items():
+        write_json(destination / f"{split}.json", rows)
+        check = checks[split]
+        print(
+            f"{split}: {check['rows']} rows, "
+            f"{check['with_empty_annotations']} empty, "
+            f"{check['offset_mismatch_count']} offset mismatches"
+        )
 
-if __name__ == "__main__":
-    main()
+    write_json(destination / "dataset_info.json", registry)
+    write_json(destination / "conversion_report.json", checks)
+    return destination
