@@ -1,7 +1,8 @@
 """Print hard character span-overlap macro F1 for LLM epoch or zero-shot outputs.
 
 Load the original split files with LLMSpanEvaluator. Generate one response per
-post in the order returned by evaluator.texts(split), then call evaluate().
+post, then call evaluate(). Pass match_by_task_id=True to match by task_id
+instead of the original split order.
 The file is self-contained and uses only Python built-ins.
 """
 
@@ -171,6 +172,20 @@ def _read_records(source):
                     raise ValueError(f"{source}, line {number}. {error}") from error
         return rows if isinstance(rows, list) else [rows]
     return list(source)
+
+
+def _records_by_task_id(rows, description):
+    """Index records by task ID, accepting both integer and string IDs."""
+    by_id = {}
+    for index, row in enumerate(rows, 1):
+        task_id = row.get("task_id") if isinstance(row, dict) else None
+        if type(task_id) not in (int, str) or not str(task_id).strip():
+            raise ValueError(f"{description}, row {index} needs a valid top-level task_id.")
+        key = str(task_id).strip()
+        if key in by_id:
+            raise ValueError(f"{description}, row {index} has duplicate task_id {key!r}.")
+        by_id[key] = row
+    return by_id
 
 
 def _result_items(response):
@@ -472,11 +487,11 @@ def _union(masks):
 
 
 class LLMSpanEvaluator:
-    """Cache the original gold splits and score one ordered prediction batch at a time."""
+    """Cache the original gold splits and score one prediction batch at a time."""
 
     def __init__(self, gold_paths, *, text_column="content", span_column="results",
                  gold_category_field="auto", gold_offset_unit="utf16",
-                 quote_min_similarity=0.98, category_max_edits=2):
+                 quote_min_similarity=0.98, category_max_edits=2, match_by_task_id=False):
         if not isinstance(gold_paths, dict) or not gold_paths:
             raise ValueError("gold_paths must map split names to their original JSON or JSONL files.")
         if gold_offset_unit not in ("utf16", "python"):
@@ -489,10 +504,16 @@ class LLMSpanEvaluator:
             raise ValueError("category_max_edits must be a nonnegative integer.")
         self.quote_min_similarity = quote_min_similarity
         self.category_max_edits = category_max_edits
+        self.match_by_task_id = match_by_task_id
+        self._gold_task_ids = {}
         self.gold = {}
         for split, source in gold_paths.items():
+            rows = _read_records(source)
+            if match_by_task_id:
+                by_id = _records_by_task_id(rows, f"Gold split {split!r}")
+                self._gold_task_ids[split] = tuple(by_id)
             posts = []
-            for index, row in enumerate(_read_records(source), 1):
+            for index, row in enumerate(rows, 1):
                 try:
                     posts.append(_gold_post(row, text_column, span_column, gold_category_field, gold_offset_unit))
                 except (KeyError, TypeError, ValueError) as error:
@@ -502,19 +523,39 @@ class LLMSpanEvaluator:
             self.gold[split] = posts
 
     def texts(self, split="validation"):
-        """Return the original input texts in the order expected by evaluate()."""
+        """Return the input texts in original split order."""
         return [text for text, _, _ in self.gold[split]]
+
+    def task_ids(self, split="validation"):
+        """Return the IDs in the same order as texts() when ID matching is enabled."""
+        if not self.match_by_task_id:
+            raise ValueError("task_ids() requires match_by_task_id=True.")
+        return list(self._gold_task_ids[split])
 
     def evaluate(self, predictions, *, split="validation", epoch=None):
         """Print and return hard standard-overlap macro F1 as a float in [0, 1].
 
-        Pass a JSON/JSONL prediction file or an ordered batch of JSON response
-        strings, parsed dicts, or existing prediction-export records. Keep one
-        result per input, using None for a missing or failed generated reply.
+        Pass a JSON/JSONL prediction file or a batch of JSON response strings,
+        parsed dicts, or prediction-export records. In ID mode, each result must
+        be a dict with a top-level task_id. For a failed reply, pass a record with
+        the task_id and prediction=None. In row-order mode, pass None for that row.
         """
         references = self.gold[split]
         outputs = _read_records(predictions)
-        if len(outputs) != len(references):
+        if self.match_by_task_id:
+            by_id = _records_by_task_id(outputs, f"Predictions for split {split!r}")
+            gold_ids = self._gold_task_ids[split]
+            gold_id_set = set(gold_ids)
+            missing = gold_id_set - by_id.keys()
+            unexpected = by_id.keys() - gold_id_set
+            if missing or unexpected:
+                raise ValueError(
+                    f"Predictions for split {split!r} have {len(missing)} missing task IDs "
+                    f"(examples: {sorted(missing)[:5]}) and {len(unexpected)} unexpected task IDs "
+                    f"(examples: {sorted(unexpected)[:5]})."
+                )
+            outputs = [by_id[task_id] for task_id in gold_ids]
+        elif len(outputs) != len(references):
             raise ValueError(f"{split!r} requires one prediction per original gold row. "
                              f"Got {len(outputs)} predictions for {len(references)} rows.")
 
