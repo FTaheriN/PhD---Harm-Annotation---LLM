@@ -1,9 +1,6 @@
 """Prediction exports and external span-overlap evaluation for prepared Alpaca splits."""
 
 import json
-import math
-from importlib import import_module
-from numbers import Real
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -18,7 +15,7 @@ def read_split(data_dir, split):
     if not isinstance(rows, list) or not rows:
         raise ValueError(f"Expected a nonempty JSON array in {path}.")
     for number, row in enumerate(rows, 1):
-        if "id" not in row or row["id"] is None:
+        if not isinstance(row, dict) or type(row.get("id")) not in (int, str) or not str(row["id"]).strip():
             raise ValueError(f"{path}, row {number}: missing id. Reprepare the split with IDs.")
     return rows
 
@@ -67,6 +64,7 @@ def predict_rows(rows, chat, output_path):
                 "raw_output": raw,
                 "annotations": annotations,
                 "llm_error": error,
+                "valid_format": error is None,
                 "finish_reason": response.finish_reason,
                 "expected": json.loads(row["output"]),
             }
@@ -107,52 +105,3 @@ def predict_test(train_config, max_new_tokens=1024, limit=5, *, split="test", pr
     path = predict_rows(rows, model.chat, train_config.parent / f"{split}-predictions-{stamp}.jsonl")
     print(f"Saved {len(rows)} predictions to {path}")
     return path
-
-
-def load_evaluator(reference):
-    """Resolve an evaluator reference like 'standarad_overlap_eval:score_split'."""
-    module_name, separator, function_name = reference.partition(":")
-    if not separator or not module_name or not function_name:
-        raise ValueError("Use evaluator='module:function'.")
-    evaluator = getattr(import_module(module_name), function_name)
-    if not callable(evaluator):
-        raise TypeError(f"{reference} is not callable.")
-    return evaluator
-
-
-def evaluate_predictions(path, evaluator):
-    """Pass aligned prediction and gold lists to the external evaluator.
-
-    Each list contains dictionaries with task_id and annotations. Annotations
-    use span_text and harm_category. Invalid responses are counted as empty
-    predictions and remain available verbatim in the prediction JSONL.
-    The evaluator returns macro F1 as a number or {"macro_f1": number},
-    on the 0 to 1 scale.
-    """
-    predicted, gold = [], []
-    invalid_count = 0
-    with Path(path).open(encoding="utf-8") as file:
-        for line in file:
-            row = json.loads(line)
-            annotations = row["annotations"]
-            invalid = row["llm_error"] is not None or annotations is None
-            invalid_count += int(invalid)
-            predicted.append({
-                "task_id": row["task_id"],
-                "annotations": [] if invalid else annotations,
-            })
-            gold.append({
-                "task_id": row["task_id"],
-                "annotations": normalize_annotations(row["expected"]),
-            })
-    if not predicted:
-        raise ValueError(f"No predictions in {path}")
-
-    result = evaluator(predicted, gold)
-    score = result["macro_f1"] if isinstance(result, dict) else result
-    if (
-        isinstance(score, bool) or not isinstance(score, Real)
-        or not math.isfinite(score) or not 0 <= score <= 1
-    ):
-        raise ValueError("The overlap evaluator must return a finite macro F1 from 0 to 1.")
-    return {"rows": len(predicted), "macro_f1": float(score), "invalid_predictions": invalid_count}

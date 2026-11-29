@@ -532,29 +532,34 @@ class LLMSpanEvaluator:
             raise ValueError("task_ids() requires match_by_task_id=True.")
         return list(self._gold_task_ids[split])
 
-    def evaluate(self, predictions, *, split="validation", epoch=None):
+    def evaluate(self, predictions, *, split="validation", epoch=None, allow_subset=False):
         """Print and return hard standard-overlap macro F1 as a float in [0, 1].
 
         Pass a JSON/JSONL prediction file or a batch of JSON response strings,
         parsed dicts, or prediction-export records. In ID mode, each result must
         be a dict with a top-level task_id. For a failed reply, pass a record with
         the task_id and prediction=None. In row-order mode, pass None for that row.
+        With allow_subset=True, score only the supplied task IDs in ID mode.
         """
         references = self.gold[split]
         outputs = _read_records(predictions)
+        if allow_subset and (not self.match_by_task_id or not outputs):
+            raise ValueError("Subset scoring requires ID matching and nonempty predictions.")
         if self.match_by_task_id:
             by_id = _records_by_task_id(outputs, f"Predictions for split {split!r}")
             gold_ids = self._gold_task_ids[split]
             gold_id_set = set(gold_ids)
             missing = gold_id_set - by_id.keys()
             unexpected = by_id.keys() - gold_id_set
-            if missing or unexpected:
+            if unexpected or (missing and not allow_subset):
                 raise ValueError(
                     f"Predictions for split {split!r} have {len(missing)} missing task IDs "
                     f"(examples: {sorted(missing)[:5]}) and {len(unexpected)} unexpected task IDs "
                     f"(examples: {sorted(unexpected)[:5]})."
                 )
-            outputs = [by_id[task_id] for task_id in gold_ids]
+            if allow_subset:
+                references = [post for task_id, post in zip(gold_ids, references) if task_id in by_id]
+            outputs = [by_id[task_id] for task_id in gold_ids if task_id in by_id]
         elif len(outputs) != len(references):
             raise ValueError(f"{split!r} requires one prediction per original gold row. "
                              f"Got {len(outputs)} predictions for {len(references)} rows.")

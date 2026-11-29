@@ -3,22 +3,11 @@
 Keep this file beside annotation_predictions.py and import from that directory.
 Example:
     from annotation_pipeline import run_pipeline
-    result = run_pipeline(
-        {"model_name_or_path": "Qwen/Qwen3-30B-A3B-Instruct-2507",
-         "template": "qwen3_nothink", "cutoff_len": 2048,
-         "quantization_bit": 4, "lora_rank": 16},
-        PREPARED_DIR, PROJECT / "runs",
-        evaluator="standarad_overlap_eval:score_split",
-        epoch_limit=16, live_plot=True,
-    )
+    result = run_pipeline("training.example.yaml", PREPARED_DIR, PROJECT / "runs")
 
-The config may be a dictionary or a JSON/YAML path. Use prepared Alpaca JSON
-splits with IDs. Split membership and results paths come from the function
-arguments. Put the evaluator module in the same folder and replace score_split
-with its callable name. The callable contract is documented in
-annotation_predictions.evaluate_predictions. Set epoch_limit=None to score full
-splits each epoch. The pipeline selects the highest validation macro F1 by
-default. max_steps=5 is useful for checking the workflow on a GPU.
+The YAML can contain a training section for LLaMA-Factory and an evaluation
+section for the original gold files and LLMSpanEvaluator options. Relative gold
+paths in the YAML resolve from the YAML's directory.
 """
 
 import json
@@ -33,13 +22,12 @@ import yaml
 
 from annotation_predictions import (
     SPLITS,
-    evaluate_predictions,
     load_chat_model,
-    load_evaluator,
     predict_rows,
     predict_test,
     read_split,
 )
+from standard_overlap_eval import LLMSpanEvaluator
 
 _EVENT = "ANNOTATION_EPOCH_METRICS "
 _DEFAULTS = {
@@ -170,7 +158,7 @@ def _make_plot():
 
 def run_pipeline(
     training_config, data_dir, results_dir, *,
-    evaluator, epoch_splits=("train", "validation"), epoch_limit=None,
+    gold_paths=None, gold_offset_unit=None, epoch_splits=("train", "validation"), epoch_limit=None,
     final_limit=None, max_new_tokens=1024, live_plot=True,
 ):
     """Train, evaluate each epoch, then export and score all splits using the final adapter."""
@@ -183,20 +171,65 @@ def run_pipeline(
     if type(max_new_tokens) is not int or max_new_tokens < 1:
         raise ValueError("max_new_tokens must be a positive integer.")
 
-    load_evaluator(evaluator)
-    settings, run_dir = _settings(training_config, data_dir, results_dir)
+    config_dir = Path.cwd()
+    if isinstance(training_config, (str, Path)):
+        config_path = Path(training_config).resolve()
+        config_dir = config_path.parent
+        training_config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(training_config, dict):
+        raise ValueError("Training configuration must contain a mapping.")
+
+    if "training" in training_config or "evaluation" in training_config:
+        training_settings = training_config.get("training")
+        evaluation = training_config.get("evaluation", {})
+        if not isinstance(training_settings, dict) or not isinstance(evaluation, dict):
+            raise ValueError("The training and evaluation sections must be mappings.")
+    else:
+        training_settings, evaluation = training_config, {}
+
+    evaluator_options = dict(evaluation)
+    configured_paths = evaluator_options.pop("gold_paths", None)
+    base_dir = config_dir if gold_paths is None else Path.cwd()
+    paths = configured_paths if gold_paths is None else gold_paths
+    if not isinstance(paths, dict) or set(paths) != set(SPLITS):
+        raise ValueError(f"gold_paths must contain exactly {SPLITS}.")
+    gold_paths = {
+        split: str((base_dir / Path(path).expanduser()).resolve())
+        for split, path in paths.items()
+    }
+
+    supported = {
+        "text_column", "span_column", "gold_category_field", "gold_offset_unit",
+        "quote_min_similarity", "category_max_edits",
+    }
+    unknown = evaluator_options.keys() - supported
+    if unknown:
+        raise ValueError(f"Unknown evaluation options: {sorted(unknown)}")
+    if gold_offset_unit is not None:
+        evaluator_options["gold_offset_unit"] = gold_offset_unit
+
+    evaluator = LLMSpanEvaluator(gold_paths, match_by_task_id=True, **evaluator_options)
+    settings, run_dir = _settings(training_settings, data_dir, results_dir)
     if settings["load_best_model_at_end"]:
         if "validation" not in epoch_splits:
             raise ValueError("Include validation in epoch_splits for best-model selection.")
         settings["metric_for_best_model"] = "eval_macro_f1"
         settings["greater_is_better"] = True
     for split in SPLITS:
-        read_split(data_dir, split)
+        rows = read_split(data_dir, split)
+        prepared_ids = {str(row["id"]).strip() for row in rows}
+        gold_ids = set(evaluator.task_ids(split))
+        if len(prepared_ids) != len(rows) or prepared_ids != gold_ids:
+            raise ValueError(
+                f"{split}: prepared rows must match the original gold task IDs exactly, "
+                "with no duplicates. Reprepare from the corresponding original split."
+            )
+    del evaluator
 
     config_path = _train(settings, run_dir, {
         "epoch_splits": epoch_splits, "epoch_limit": epoch_limit,
         "max_new_tokens": max_new_tokens, "final_limit": final_limit, "predict_final": True,
-        "evaluator": evaluator,
+        "gold_paths": gold_paths, "evaluator_options": evaluator_options,
     }, live_plot)
     return {
         "run_dir": run_dir,
@@ -233,12 +266,13 @@ def train_adapter(
 
 
 def _epoch_callback(settings, options, run_dir):
+    from dataclasses import fields
     from functools import partial
 
     import torch
     from llamafactory.chat.hf_engine import HuggingfaceEngine
     from llamafactory.data import get_template_and_fix_tokenizer
-    from llamafactory.hparams import get_train_args
+    from llamafactory.hparams import DataArguments, GeneratingArguments, ModelArguments
     from llamafactory.model import load_tokenizer
     from transformers import TrainerCallback
 
@@ -251,7 +285,10 @@ def _epoch_callback(settings, options, run_dir):
             rows = [rows[index] for index in indices]
         samples[split] = rows
 
-    evaluator = load_evaluator(options["evaluator"]) if samples else None
+    evaluator = LLMSpanEvaluator(
+        {split: options["gold_paths"][split] for split in samples},
+        match_by_task_id=True, **options["evaluator_options"],
+    ) if samples else None
 
     class EpochMetrics(TrainerCallback):
         def __init__(self):
@@ -276,7 +313,16 @@ def _epoch_callback(settings, options, run_dir):
             }
             if samples:
                 if self.bundle is None:
-                    model_args, data_args, _, _, generating_args = get_train_args(settings)
+                    # Construct only inference-related arguments. Re-parsing
+                    # TrainingArguments here can reset the active AcceleratorState.
+                    model_args, data_args, generating_args = (
+                        argument_type(**{
+                            field.name: settings[field.name]
+                            for field in fields(argument_type)
+                            if field.init and field.name in settings
+                        })
+                        for argument_type in (ModelArguments, DataArguments, GeneratingArguments)
+                    )
                     self.bundle = load_tokenizer(model_args)
                     self.template = get_template_and_fix_tokenizer(self.bundle["tokenizer"], data_args)
                     self.generation = generating_args.to_dict()
@@ -299,7 +345,11 @@ def _epoch_callback(settings, options, run_dir):
                                 ),
                                 path,
                             )
-                            report["splits"][split] = evaluate_predictions(path, evaluator)
+                            score = evaluator.evaluate(
+                                path, split=split, epoch=state.epoch,
+                                allow_subset=options["epoch_limit"] is not None,
+                            )
+                            report["splits"][split] = {"rows": len(rows), "macro_f1": score}
                 finally:
                     model.train(was_training)
 
@@ -335,12 +385,18 @@ def _worker(config_path, options_path, action):
         raise RuntimeError("Training finished without a saved adapter.")
 
     model = load_chat_model(settings, options["max_new_tokens"])
-    evaluator = load_evaluator(options["evaluator"])
+    evaluator = LLMSpanEvaluator(
+        options["gold_paths"], match_by_task_id=True,
+        **options["evaluator_options"],
+    )
     scores = {}
     for split in SPLITS:
         rows = read_split(settings["dataset_dir"], split)[:options["final_limit"]]
         path = predict_rows(rows, model.chat, run_dir / f"{split}-predictions.jsonl")
-        scores[split] = evaluate_predictions(path, evaluator)
+        score = evaluator.evaluate(
+            path, split=split, epoch="final", allow_subset=options["final_limit"] is not None,
+        )
+        scores[split] = {"rows": len(rows), "macro_f1": score}
         print(f"Saved {len(rows)} {split} predictions to {path}", flush=True)
     (run_dir / "final-metrics.json").write_text(
         json.dumps(scores, indent=2) + "\n", encoding="utf-8"
