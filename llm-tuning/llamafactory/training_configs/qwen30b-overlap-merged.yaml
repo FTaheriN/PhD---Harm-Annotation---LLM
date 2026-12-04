@@ -1,4 +1,5 @@
 preparation:
+  include_thread_context: false
   instruction_path: prompts/span-annot.txt
   categories_path: prompts/harm_categories_merged.txt
 
@@ -23,7 +24,7 @@ training:
   learning_rate: 0.0001
   lr_scheduler_type: cosine
   warmup_ratio: 0.03
-  num_train_epochs: 2
+  num_train_epochs: 4
   max_steps: -1  # Smoke run. Set to -1 for the full run.
   seed: 42
 
@@ -36,3 +37,10 @@ evaluation:
   span_column: results
   gold_category_field: mapped_category
   gold_offset_unit: utf16
+
+
+spartan:
+  check_lengths: true
+  epoch_limit: 8
+  final_limit: 5
+  max_new_tokens: 1024

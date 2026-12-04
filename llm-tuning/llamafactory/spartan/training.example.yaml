@@ -1,0 +1,42 @@
+preparation:
+  include_thread_context: false
+  instruction_path: ../prompts/span-annot-thread-post.txt
+  categories_path: ../prompts/harm_categories.txt
+
+training:
+  model_name_or_path: Qwen/Qwen3-30B-A3B-Instruct-2507
+  template: qwen3_nothink
+  cutoff_len: 3140
+  finetuning_type: lora
+  lora_rank: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  lora_target: q_proj,k_proj,v_proj,o_proj
+  quantization_bit: none
+  bf16: true
+  gradient_checkpointing: true
+  per_device_train_batch_size: 1
+  per_device_eval_batch_size: 1
+  gradient_accumulation_steps: 8
+  learning_rate: 0.0001
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.03
+  num_train_epochs: 4
+  max_steps: -1
+  seed: 42
+
+evaluation:
+  gold_paths:
+    train: /absolute/spartan/path/train.json
+    validation: /absolute/spartan/path/validation.json
+    test: /absolute/spartan/path/test.json
+  text_column: content
+  span_column: results
+  gold_category_field: mapped_category
+  gold_offset_unit: utf16
+
+spartan:
+  check_lengths: true
+  epoch_limit: 8
+  final_limit: 5
+  max_new_tokens: 1024
