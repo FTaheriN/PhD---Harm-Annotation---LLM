@@ -1,7 +1,12 @@
+preparation:
+  include_thread_context: true
+  instruction_path: ../prompts/span-annot-thread-post.txt
+  categories_path: ../prompts/harm_categories.txt
+
 training:
   model_name_or_path: Qwen/Qwen3-30B-A3B-Instruct-2507
   template: qwen3_nothink
-  cutoff_len: 2048
+  cutoff_len: 3140
 
   finetuning_type: lora
   lora_rank: 8

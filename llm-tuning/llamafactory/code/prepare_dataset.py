@@ -1,6 +1,8 @@
 import argparse
 import json
 import re
+import random
+from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
 
@@ -130,7 +132,7 @@ def show_samples(prepared_dir, split="train", per_group=2, seed=42):
 
 
 
-def load_prompt_files(instruction_path, categories_path):
+def load_prompt_files(instruction_path, categories_path, *, include_thread_context=False):
     template = instruction_path.read_text(encoding="utf-8-sig").strip()
     categories = categories_path.read_text(encoding="utf-8-sig").strip()
 
@@ -143,19 +145,29 @@ def load_prompt_files(instruction_path, categories_path):
                 f"{instruction_path.name} must contain exactly one {placeholder}."
             )
 
+    for placeholder in ("{thread_title}", "{preceding_post}"):
+        expected = 1 if include_thread_context else 0
+        if template.count(placeholder) != expected:
+            raise ValueError(
+                f"{instruction_path.name} must contain {expected} occurrence(s) of "
+                f"{placeholder} with include_thread_context={include_thread_context}."
+            )
+
     return template, categories
 
 
-def render_prompt(template, categories, content):
+def render_prompt(template, categories, content, *, context=None):
     replacements = {"categories": categories, "text": content}
+    if context is not None:
+        replacements.update(context)
     return re.sub(
-        r"\{(categories|text)\}",
+        r"\{(categories|text|thread_title|preceding_post)\}",
         lambda match: replacements[match.group(1)],
         template,
     )
 
 
-def convert_split(path, template, categories):
+def convert_split(path, template, categories, *, include_thread_context=False):
     examples = []
     positives = 0
     mismatch_count = 0
@@ -219,12 +231,25 @@ def convert_split(path, template, categories):
         annotations = [annotation for _, annotation in ordered_annotations]
         positives += bool(annotations)
 
-        if "id" not in record or record["id"] is None:
-            raise ValueError(f"{location}: missing source id.")
-        
+        task_id = record.get("task_id", record.get("id"))
+        if type(task_id) not in (int, str) or not str(task_id).strip():
+            raise ValueError(f"{location}: missing a valid source task_id or id.")
+
+        context = None
+        if include_thread_context:
+            context = {}
+            for placeholder, field in (
+                ("thread_title", "thread_title"),
+                ("preceding_post", "preceding_post_content"),
+            ):
+                value = record.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise ValueError(f"{location}: {field} must be text or null.")
+                context[placeholder] = value if value and value.strip() else "(Not provided.)"
+
         examples.append({
-            "id": record["id"],
-            "instruction": render_prompt(template, categories, content),
+            "id": task_id,
+            "instruction": render_prompt(template, categories, content, context=context),
             "input": "",
             "output": json.dumps(
                 {"annotations": annotations},
@@ -242,14 +267,20 @@ def convert_split(path, template, categories):
     }
 
 
-def prepare_splits(sources, destination, instruction_path, categories_path):
-    template, categories = load_prompt_files(instruction_path, categories_path)
+def prepare_splits(
+    sources, destination, instruction_path, categories_path, *, include_thread_context=False
+):
+    template, categories = load_prompt_files(
+        instruction_path, categories_path, include_thread_context=include_thread_context,
+    )
     converted = {}
     checks = {}
     registry = {}
 
     for split, source in sources.items():
-        converted[split], checks[split] = convert_split(source, template, categories)
+        converted[split], checks[split] = convert_split(
+            source, template, categories, include_thread_context=include_thread_context,
+        )
         registry[f"annotation_{split}"] = {
             "file_name": f"{split}.json",
             "formatting": "alpaca",
@@ -273,3 +304,29 @@ def prepare_splits(sources, destination, instruction_path, categories_path):
     write_json(destination / "dataset_info.json", registry)
     write_json(destination / "conversion_report.json", checks)
     return destination
+
+def prepare_from_config(config_path, destination):
+    """Prepare the original gold splits named in the pipeline YAML."""
+    import yaml
+
+    config_path = Path(config_path).expanduser().resolve()
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    preparation = config["preparation"]
+    include_thread_context = preparation.get("include_thread_context", False)
+    if type(include_thread_context) is not bool:
+        raise ValueError("preparation.include_thread_context must be true or false.")
+
+    def resolve_path(value):
+        return (config_path.parent / Path(value).expanduser()).resolve()
+
+    sources = {
+        split: resolve_path(path)
+        for split, path in config["evaluation"]["gold_paths"].items()
+    }
+    return prepare_splits(
+        sources,
+        Path(destination),
+        resolve_path(preparation["instruction_path"]),
+        resolve_path(preparation["categories_path"]),
+        include_thread_context=include_thread_context,
+    )
