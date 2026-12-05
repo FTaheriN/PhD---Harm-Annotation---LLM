@@ -114,7 +114,7 @@ echo "Predictions: $OUTPUT"
 
 # PROJ=/data/scratch/projects/punim0478/fatitaheri/llm-serving
 # IMAGE="$PROJ/vllm-0.17.1.sif"
-# SAMPLE=/data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_piiRev_filtered/small_sample.json
+# SAMPLE=/data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_piiRev_filtered/harm_consensus_mapped_filtered.json
 # MODEL=meta-llama/Llama-3.2-3B-Instruct
 # APPTAINERENV_HF_HUB_OFFLINE=1 \
 #   bash -l ./test-span-model.sh \

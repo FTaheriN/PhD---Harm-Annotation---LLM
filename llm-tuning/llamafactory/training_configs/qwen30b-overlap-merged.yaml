@@ -42,6 +42,6 @@ evaluation:
 
 spartan:
   check_lengths: true
-  epoch_limit: none
-  final_limit: none
+  epoch_limit: null
+  final_limit: null
   max_new_tokens: 1024
