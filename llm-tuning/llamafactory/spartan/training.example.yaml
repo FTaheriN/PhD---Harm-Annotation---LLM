@@ -27,9 +27,9 @@ training:
 
 evaluation:
   gold_paths:
-    train: /absolute/spartan/path/train.json
-    validation: /absolute/spartan/path/validation.json
-    test: /absolute/spartan/path/test.json
+    train: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/train.json
+    validation: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/validation.json
+    test: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/test.json
   text_column: content
   span_column: results
   gold_category_field: mapped_category

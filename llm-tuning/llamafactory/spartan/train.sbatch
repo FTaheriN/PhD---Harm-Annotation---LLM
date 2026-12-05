@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+#SBATCH --account=punim0478
+#SBATCH --constraint=dlg5
 #SBATCH --job-name=annotation-sft
 #SBATCH --partition=deeplearn
 #SBATCH --qos=gpgpudeeplearn
@@ -7,7 +9,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=96G
-#SBATCH --time=10:00:00
+#SBATCH --time=03:00:00
 
 set -euo pipefail
 umask 077

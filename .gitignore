@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 client-env/
+/llm-tuning/llamafactory/venv/
+/llm-tuning/llamafactory/pip-cache/
 .venv/
 
 # Container images and caches
