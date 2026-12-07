@@ -10,39 +10,36 @@ export HF_HOME="${HF_HOME:-$project_dir/hf-cache}"
 export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 export CLIENT_PYTHON="${CLIENT_PYTHON:-$script_dir/client-env/bin/python}"
 export TASK_ID_FIELD="${TASK_ID_FIELD:-task_id}"
+requested_model_len="${MAX_MODEL_LEN:-}"
 export MAX_MODEL_LEN="${MAX_MODEL_LEN:-8192}"
 export SPAN_MODULES="${SPAN_MODULES-GCCcore/11.3.0 Apptainer/1.1.8 Python/3.10.4}"
-RESULTS_ROOT="${RESULTS_ROOT:-/scratch/punim0478/fatitaheri/zero-shot-results}"
+RESULTS_ROOT="${RESULTS_ROOT:-/scratch/punim0478/fatitaheri/llm-results/zero-shot}"
 INSTRUCTION_PROMPT="${INSTRUCTION_PROMPT:-$script_dir/code/prompts/span_harm_category_prompt.txt}"
 HARM_CATEGORIES="${HARM_CATEGORIES:-$script_dir/code/prompts/harm_categories_merged.txt}"
 
 # Change these three rows to select the models, images and GPU counts.
-# Format: Hugging Face model ID | SIF path | tensor parallel size
-# Format: model ID | SIF path | GPU count | constraint
-# models=(
-#     "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-#     "Qwen/Qwen3-30B-A3B-Instruct-2507|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-#     "Qwen/Qwen3.5-35B-A3B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-#     "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
-#     "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
-#     "google/gemma-4-31B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
-# )
+# Format: Hugging Face model ID | SIF path | tensor parallel size | optional Slurm constraint
 models=(
-    "Qwen/Qwen3.5-2B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
-    "Qwen/Qwen3.5-9B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
-    "google/gemma-4-E2B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
+    "Qwen/Qwen3.5-2B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1"
+    "Qwen/Qwen3.5-9B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1"
+    "google/gemma-4-E2B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1"
 )
 
 dry_run=false
 retry_path=""
+retry_mode=length
 while (( $# )); do
     case "$1" in
         --dry-run) dry_run=true; shift ;;
-        --retry-length)
+        --retry-length|--resume|--resume-with-errors)
             if (( $# < 2 )) || [[ -n "$retry_path" || "$2" == --* ]]; then
-                echo "--retry-length requires one completed prediction JSONL path." >&2
+                echo "$1 requires one prediction JSONL path from a stopped job." >&2
                 exit 2
             fi
+            case "$1" in
+                --resume) retry_mode=missing ;;
+                --resume-with-errors) retry_mode=missing-and-errors ;;
+            esac
             retry_path="$(realpath -e -- "$2")"
             shift 2
             ;;
@@ -53,7 +50,7 @@ done
 if [[ -n "$retry_path" ]]; then
     settings_file="$(dirname -- "$retry_path")/settings.txt"
     if [[ ! -f "$retry_path" || ! -r "$settings_file" ]]; then
-        echo "Retry requires a completed prediction JSONL and its sibling settings.txt." >&2
+        echo "This mode requires a prediction JSONL and its sibling settings.txt." >&2
         exit 2
     fi
     setting() {
@@ -81,8 +78,8 @@ case "$SPAN_THINKING" in
         models=(
             "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
             "google/gemma-4-31B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
-            "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
             "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+            "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
             "Qwen/Qwen3-30B-A3B-Thinking-2507|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
             "Qwen/Qwen3.5-9B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
         )
@@ -115,11 +112,11 @@ if [[ -n "$retry_path" ]]; then
     dataset="$(realpath -e -- "$(setting dataset)")"
     instruction="$(realpath -e -- "$(setting prompt)")"
     categories="$(realpath -e -- "$(setting categories)")"
-    retry_arg=("$retry_path")
+    retry_arg=("$retry_path" "$retry_mode")
 else
     if (( $# < 1 )); then
         echo "Usage: bash $0 [--dry-run] DATASET [sbatch options...]" >&2
-        echo "       bash $0 [--dry-run] --retry-length PREDICTIONS.jsonl [sbatch options...]" >&2
+        echo "       bash $0 [--dry-run] {--retry-length|--resume|--resume-with-errors} PREDICTIONS.jsonl [sbatch options...]" >&2
         exit 2
     fi
     dataset="$(realpath -e -- "$1")"
@@ -143,7 +140,7 @@ done
 
 # Check prompt, input IDs and client imports before submitting any job.
 bash "$script_dir/span-inference.sbatch" --dry-run \
-    "$script_dir" "$dataset" "$instruction" "$categories"
+    "$script_dir" "$dataset" "$instruction" "$categories" "${retry_arg[@]}"
 if [[ "$dry_run" == true ]]; then
     echo "Dry run passed. No Slurm jobs submitted."
     exit 0
@@ -160,17 +157,12 @@ echo "Results: $batch_dir"
 for spec in "${models[@]}"; do
     IFS='|' read -r model image gpus constraint <<< "$spec"
     name="${model##*/}"
-
     constraint_arg=()
     if [[ -n "$constraint" ]]; then
         constraint_arg=(--constraint="$constraint")
     fi
-
-    sbatch --job-name="$name" --gres="gpu:$gpus" "$@" \
-        "${constraint_arg[@]}" \
-        --output="$batch_dir/%x-%j.slurm.log" \
-        --error="$batch_dir/%x-%j.slurm.err" \
+    sbatch "${constraint_arg[@]}" --job-name="$name" --gres="gpu:$gpus" \
+        --output="$batch_dir/%x-%j.slurm.log" "$@" \
         "$batch_dir/span-inference.sbatch" \
-        "$script_dir" "$dataset" "$batch_dir" "$model" "$image" "$gpus" \
-        "${retry_arg[@]}"
+        "$script_dir" "$dataset" "$batch_dir" "$model" "$image" "$gpus" "${retry_arg[@]}"
 done

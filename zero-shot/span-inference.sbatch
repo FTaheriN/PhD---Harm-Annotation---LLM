@@ -47,7 +47,7 @@ if [[ "${1:-}" == --dry-run ]]; then
     cp -- "$5" "$prompts/harm_categories.txt"
     if [[ -n "${6:-}" ]]; then
         "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" prepare "$6" "$dataset" \
-            "$TASK_ID_FIELD" "$prompts/retry-input.json"
+            "$TASK_ID_FIELD" "$prompts/retry-input.json" --mode "${7:-length}"
         dataset="$prompts/retry-input.json"
     fi
     run_client "$prompts" --dry-run
@@ -61,6 +61,7 @@ model="$4"
 image="$5"
 gpus="$6"
 retry_path="${7:-}"
+retry_mode="${8:-length}"
 dtype=bfloat16
 name="${model##*/}"
 reasoning_parser=()
@@ -76,7 +77,7 @@ mkdir -- "$run_dir"
 if [[ -n "$retry_path" ]]; then
     dtype="${SPAN_RETRY_DTYPE:-bfloat16}"
     "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" prepare "$retry_path" "$dataset" \
-        "$TASK_ID_FIELD" "$run_dir/retry-input.json"
+        "$TASK_ID_FIELD" "$run_dir/retry-input.json" --mode "$retry_mode"
 fi
 mkdir -p -- "$HF_HOME" "$HF_HUB_CACHE"
 
@@ -90,7 +91,7 @@ printf 'thinking=%s\nmax_generation_tokens=%s\nreasoning_parser=%s\n' \
     "${SPAN_THINKING:-0}" "${SPAN_MAX_TOKENS:-2048}" "${reasoning_parser[1]:-}" >> "$run_dir/settings.txt"
 
 if [[ -n "$retry_path" ]]; then
-    printf 'retry_source=%s\ndtype=%s\n' "$retry_path" "$dtype" >> "$run_dir/settings.txt"
+    printf 'retry_source=%s\nretry_mode=%s\ndtype=%s\n' "$retry_path" "$retry_mode" "$dtype" >> "$run_dir/settings.txt"
     dataset="$run_dir/retry-input.json"
 fi
 
@@ -121,7 +122,7 @@ run_client "$batch_dir" --vllm-url "$server_url/v1" --model "$name" --thinking-b
 echo "Predictions: $run_dir/predictions.jsonl"
 
 if [[ -n "$retry_path" ]]; then
-    "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" merge "$retry_path" "$run_dir/predictions.jsonl"
+    "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" merge "$retry_path" "$run_dir/predictions.jsonl" --mode "$retry_mode"
 fi
 
 
