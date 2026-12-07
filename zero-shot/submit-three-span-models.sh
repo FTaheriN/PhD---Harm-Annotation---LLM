@@ -33,6 +33,45 @@ models=(
     "google/gemma-4-E2B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
 )
 
+dry_run=false
+retry_path=""
+while (( $# )); do
+    case "$1" in
+        --dry-run) dry_run=true; shift ;;
+        --retry-length)
+            if (( $# < 2 )) || [[ -n "$retry_path" || "$2" == --* ]]; then
+                echo "--retry-length requires one completed prediction JSONL path." >&2
+                exit 2
+            fi
+            retry_path="$(realpath -e -- "$2")"
+            shift 2
+            ;;
+        *) break ;;
+    esac
+done
+
+if [[ -n "$retry_path" ]]; then
+    settings_file="$(dirname -- "$retry_path")/settings.txt"
+    if [[ ! -f "$retry_path" || ! -r "$settings_file" ]]; then
+        echo "Retry requires a completed prediction JSONL and its sibling settings.txt." >&2
+        exit 2
+    fi
+    setting() {
+        local value
+        value="$(sed -n "s/^$1=//p" "$settings_file")"
+        if [[ -z "$value" ]]; then
+            echo "Missing $1 in $settings_file." >&2
+            return 1
+        fi
+        printf '%s' "$value"
+    }
+    SPAN_THINKING="$(setting thinking)"
+    TASK_ID_FIELD="$(setting task_id_field)"
+    MAX_MODEL_LEN="${requested_model_len:-$(setting max_model_len)}"
+    SPAN_MAX_TOKENS="${SPAN_MAX_TOKENS:-$(setting max_generation_tokens)}"
+    export SPAN_RETRY_DTYPE="$(sed -n 's/^dtype=//p' "$settings_file")"
+fi
+
 # Set SPAN_THINKING=1 for the separate reasoning comparison.
 export SPAN_THINKING="${SPAN_THINKING:-0}"
 case "$SPAN_THINKING" in
@@ -57,19 +96,38 @@ if [[ ! "$SPAN_MAX_TOKENS" =~ ^[1-9][0-9]*$ || ! "$MAX_MODEL_LEN" =~ ^[1-9][0-9]
     exit 2
 fi
 
-dry_run=false
-if [[ "${1:-}" == --dry-run ]]; then
-    dry_run=true
+retry_arg=()
+if [[ -n "$retry_path" ]]; then
+    model="$(setting model)"
+    image="$(setting image)"
+    gpus="$(setting tensor_parallel_size)"
+    constraint="$(sed -n 's/^constraint=//p' "$settings_file")"
+    if [[ -z "$constraint" ]]; then
+        for spec in "${models[@]}"; do
+            IFS='|' read -r candidate _ _ candidate_constraint <<< "$spec"
+            if [[ "$candidate" == "$model" ]]; then
+                constraint="$candidate_constraint"
+                break
+            fi
+        done
+    fi
+    models=("$model|$image|$gpus|$constraint")
+    dataset="$(realpath -e -- "$(setting dataset)")"
+    instruction="$(realpath -e -- "$(setting prompt)")"
+    categories="$(realpath -e -- "$(setting categories)")"
+    retry_arg=("$retry_path")
+else
+    if (( $# < 1 )); then
+        echo "Usage: bash $0 [--dry-run] DATASET [sbatch options...]" >&2
+        echo "       bash $0 [--dry-run] --retry-length PREDICTIONS.jsonl [sbatch options...]" >&2
+        exit 2
+    fi
+    dataset="$(realpath -e -- "$1")"
+    instruction="$(realpath -e -- "$INSTRUCTION_PROMPT")"
+    categories="$(realpath -e -- "$HARM_CATEGORIES")"
     shift
 fi
-if (( $# < 1 )); then
-    echo "Usage: bash $0 [--dry-run] DATASET [sbatch options...]" >&2
-    exit 2
-fi
-dataset="$(realpath -e -- "$1")"
-instruction="$(realpath -e -- "$INSTRUCTION_PROMPT")"
-categories="$(realpath -e -- "$HARM_CATEGORIES")"
-shift
+printf 'Thinking: %s | Max generation tokens: %s\n' "$SPAN_THINKING" "$SPAN_MAX_TOKENS"
 
 for index in "${!models[@]}"; do
     IFS='|' read -r model image gpus constraint <<< "${models[index]}"
@@ -78,8 +136,9 @@ for index in "${!models[@]}"; do
         echo "Expected a readable SIF and positive GPU count for $model: $image" >&2
         exit 2
     fi
-    models[index]="$model|$image|$gpus|$constraint"
-    printf 'Model: %s | Image: %s | GPUs: %s | Constraint: %s\n' "$model" "$image" "$gpus" "$constraint"
+    models[index]="$model|$image|$gpus${constraint:+|$constraint}"
+    printf 'Model: %s | Image: %s | GPUs: %s | Constraint: %s\n' \
+        "$model" "$image" "$gpus" "${constraint:-default}"
 done
 
 # Check prompt, input IDs and client imports before submitting any job.
@@ -101,10 +160,17 @@ echo "Results: $batch_dir"
 for spec in "${models[@]}"; do
     IFS='|' read -r model image gpus constraint <<< "$spec"
     name="${model##*/}"
+
+    constraint_arg=()
+    if [[ -n "$constraint" ]]; then
+        constraint_arg=(--constraint="$constraint")
+    fi
+
     sbatch --job-name="$name" --gres="gpu:$gpus" "$@" \
-        --constraint="$constraint" \
+        "${constraint_arg[@]}" \
         --output="$batch_dir/%x-%j.slurm.log" \
         --error="$batch_dir/%x-%j.slurm.err" \
         "$batch_dir/span-inference.sbatch" \
-        "$script_dir" "$dataset" "$batch_dir" "$model" "$image" "$gpus"
+        "$script_dir" "$dataset" "$batch_dir" "$model" "$image" "$gpus" \
+        "${retry_arg[@]}"
 done

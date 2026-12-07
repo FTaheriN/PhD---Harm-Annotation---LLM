@@ -45,6 +45,11 @@ if [[ "${1:-}" == --dry-run ]]; then
     trap 'rm -rf -- "$prompts"' EXIT
     cp -- "$4" "$prompts/span_harm_category_prompt.txt"
     cp -- "$5" "$prompts/harm_categories.txt"
+    if [[ -n "${6:-}" ]]; then
+        "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" prepare "$6" "$dataset" \
+            "$TASK_ID_FIELD" "$prompts/retry-input.json"
+        dataset="$prompts/retry-input.json"
+    fi
     run_client "$prompts" --dry-run
     exit 0
 fi
@@ -55,6 +60,8 @@ batch_dir="$3"
 model="$4"
 image="$5"
 gpus="$6"
+retry_path="${7:-}"
+dtype=bfloat16
 name="${model##*/}"
 reasoning_parser=()
 if [[ "${SPAN_THINKING:-0}" == 1 ]]; then
@@ -66,6 +73,11 @@ if [[ "${SPAN_THINKING:-0}" == 1 ]]; then
 fi
 run_dir="$batch_dir/$name-$SLURM_JOB_ID"
 mkdir -- "$run_dir"
+if [[ -n "$retry_path" ]]; then
+    dtype="${SPAN_RETRY_DTYPE:-bfloat16}"
+    "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" prepare "$retry_path" "$dataset" \
+        "$TASK_ID_FIELD" "$run_dir/retry-input.json"
+fi
 mkdir -p -- "$HF_HOME" "$HF_HUB_CACHE"
 
 port=$((20000 + SLURM_JOB_ID % 30000))
@@ -77,12 +89,17 @@ printf 'model=%s\nimage=%s\ntensor_parallel_size=%s\ndataset=%s\nprompt=%s\ncate
 printf 'thinking=%s\nmax_generation_tokens=%s\nreasoning_parser=%s\n' \
     "${SPAN_THINKING:-0}" "${SPAN_MAX_TOKENS:-2048}" "${reasoning_parser[1]:-}" >> "$run_dir/settings.txt"
 
+if [[ -n "$retry_path" ]]; then
+    printf 'retry_source=%s\ndtype=%s\n' "$retry_path" "$dtype" >> "$run_dir/settings.txt"
+    dataset="$run_dir/retry-input.json"
+fi
+
 nvidia-smi
 apptainer run --nv \
     --bind "$HF_HOME:$HF_HOME" --bind "$HF_HUB_CACHE:$HF_HUB_CACHE" \
     --env "HF_HOME=$HF_HOME" --env "HF_HUB_CACHE=$HF_HUB_CACHE" \
     "$image" --model "$model" --served-model-name "$name" \
-    --tensor-parallel-size "$gpus" --dtype bfloat16 --max-model-len "$MAX_MODEL_LEN" \
+    --tensor-parallel-size "$gpus" --dtype "$dtype" --max-model-len "$MAX_MODEL_LEN" \
     --max-num-seqs 2 --gpu-memory-utilization 0.90 \
     --host 127.0.0.1 --port "$port" "${reasoning_parser[@]}" > "$run_dir/vllm.log" 2>&1 &
 server_pid=$!
@@ -103,6 +120,10 @@ run_client "$batch_dir" --vllm-url "$server_url/v1" --model "$name" --thinking-b
     --output "$run_dir/predictions.jsonl" --log-file "$run_dir/pipeline.log"
 echo "Predictions: $run_dir/predictions.jsonl"
 
+if [[ -n "$retry_path" ]]; then
+    "$CLIENT_PYTHON" "$code_dir/retry_span_lengths.py" merge "$retry_path" "$run_dir/predictions.jsonl"
+fi
+
 
 # cd /scratch/punim0478/fatitaheri/llm-serving
 
@@ -111,3 +132,8 @@ echo "Predictions: $run_dir/predictions.jsonl"
 # export HARM_CATEGORIES="$PWD/zero-shot/code/prompts/harm_categories_merged.txt"
 
 # bash zero-shot/submit-three-span-models.sh --dry-run "$DATASET"
+
+# PREDICTIONS=/scratch/punim0478/fatitaheri/zero-shot-results/span_harm_category_prompt-27TkRT/Qwen3.5-27B-36208775
+# SPAN_MAX_TOKENS=6144 MAX_MODEL_LEN=12288 \
+#   bash zero-shot/submit-three-span-models.sh \
+#   --dry-run --retry-length "$PREDICTIONS"
