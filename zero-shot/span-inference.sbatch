@@ -7,7 +7,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=96G
-#SBATCH --time=02:30:00
+#SBATCH --time=04:00:00
 #SBATCH --output=%x-%j.out
 #SBATCH --error=%x-%j.err
 
@@ -56,6 +56,14 @@ model="$4"
 image="$5"
 gpus="$6"
 name="${model##*/}"
+reasoning_parser=()
+if [[ "${SPAN_THINKING:-0}" == 1 ]]; then
+    case "$model" in
+        Qwen/Qwen3*) reasoning_parser=(--reasoning-parser qwen3) ;;
+        google/gemma-4-*) reasoning_parser=(--reasoning-parser gemma4) ;;
+        *) echo "No reasoning parser configured for $model." >&2; exit 2 ;;
+    esac
+fi
 run_dir="$batch_dir/$name-$SLURM_JOB_ID"
 mkdir -- "$run_dir"
 mkdir -p -- "$HF_HOME" "$HF_HUB_CACHE"
@@ -66,6 +74,9 @@ printf 'model=%s\nimage=%s\ntensor_parallel_size=%s\ndataset=%s\nprompt=%s\ncate
     "$model" "$image" "$gpus" "$dataset" "$batch_dir/span_harm_category_prompt.txt" \
     "$batch_dir/harm_categories.txt" "$TASK_ID_FIELD" "$MAX_MODEL_LEN" > "$run_dir/settings.txt"
 
+printf 'thinking=%s\nmax_generation_tokens=%s\nreasoning_parser=%s\n' \
+    "${SPAN_THINKING:-0}" "${SPAN_MAX_TOKENS:-2048}" "${reasoning_parser[1]:-}" >> "$run_dir/settings.txt"
+
 nvidia-smi
 apptainer run --nv \
     --bind "$HF_HOME:$HF_HOME" --bind "$HF_HUB_CACHE:$HF_HUB_CACHE" \
@@ -73,7 +84,7 @@ apptainer run --nv \
     "$image" --model "$model" --served-model-name "$name" \
     --tensor-parallel-size "$gpus" --dtype bfloat16 --max-model-len "$MAX_MODEL_LEN" \
     --max-num-seqs 2 --gpu-memory-utilization 0.90 \
-    --host 127.0.0.1 --port "$port" > "$run_dir/vllm.log" 2>&1 &
+    --host 127.0.0.1 --port "$port" "${reasoning_parser[@]}" > "$run_dir/vllm.log" 2>&1 &
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true' EXIT
 trap 'exit 130' INT

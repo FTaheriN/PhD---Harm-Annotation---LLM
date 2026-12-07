@@ -213,11 +213,18 @@ class LLMClassifier:
             results.append(record)
         return results
 
-    def _complete(self, messages, schema, max_tokens: int, *, span_mode=False) -> str:
+    def _complete(self, messages, schema, max_tokens: int) -> str:
+        response = self._request_completion(messages, schema, max_tokens)
+        return response.choices[0].message.content or ""
+
+    def _request_completion(self, messages, schema, max_tokens: int, *, span_mode=False):
         if span_mode and os.environ.get("VLLM_MODERN_SPAN_API") == "1":
             extra_body = {"structured_outputs": {"json": schema}}
-            if self.model.startswith(("Qwen3.5-", "Qwen3.6-")):
+            if os.environ.get("SPAN_THINKING") == "1":
+                extra_body["chat_template_kwargs"] = {"enable_thinking": True}
+            elif self.model.startswith(("Qwen3.5-", "Qwen3.6-")):
                 extra_body["chat_template_kwargs"] = {"enable_thinking": False}
+            max_tokens = int(os.environ.get("SPAN_MAX_TOKENS", max_tokens))
         else:
             extra_body = {
                 "guided_json": schema,
@@ -226,14 +233,13 @@ class LLMClassifier:
                 },
             }
 
-        response = self._client.chat.completions.create(
+        return self._client.chat.completions.create(
             model=self.model,
             messages=messages,
             temperature=0.0,
             max_tokens=max_tokens,
             extra_body=extra_body,
         )
-        return response.choices[0].message.content or ""
 
     def annotate_spans(
         self, content: str, template: str, categories: str, allowed_categories: set[str]
@@ -244,17 +250,30 @@ class LLMClassifier:
             lambda match: values[match[1]],
             template,
         )
-        raw = None
         error = None
+        diagnostics = {}
+        raw = None
 
         for attempt in range(self.max_retries):
+            raw = None
+            diagnostics = {"finish_reason": None, "completion_tokens": None, "reasoning_present": None}
             try:
-                raw = self._complete(
+                response = self._request_completion(
                     [{"role": "user", "content": prompt}],
                     SpanAnnotationResponse.model_json_schema(),
                     2048,
                     span_mode=True,
                 )
+                choice = response.choices[0]
+                message = choice.message
+                raw = message.content or ""
+                diagnostics = {
+                    "finish_reason": getattr(choice, "finish_reason", None),
+                    "completion_tokens": getattr(getattr(response, "usage", None), "completion_tokens", None),
+                    "reasoning_present": bool(
+                        getattr(message, "reasoning", None) or getattr(message, "reasoning_content", None)
+                    ),
+                }
                 result = SpanAnnotationResponse.model_validate_json(raw, strict=True)
                 annotations = []
                 for span in result.annotations:
@@ -273,10 +292,18 @@ class LLMClassifier:
                     "raw_output": raw,
                     "annotations": annotations,
                     "llm_error": None,
+                    **diagnostics,
                 }
             except Exception as exc:
-                error = type(exc).__name__
+                if isinstance(exc, ValidationError) and raw is not None and not raw.strip():
+                    error = (
+                        "GenerationLengthLimit"
+                        if diagnostics["finish_reason"] == "length"
+                        else "EmptyFinalAnswer"
+                    )
+                else:
+                    error = type(exc).__name__
                 if attempt + 1 < self.max_retries:
                     time.sleep(self.retry_delay)
 
-        return {"raw_output": raw, "annotations": None, "llm_error": error}
+        return {"raw_output": raw, "annotations": None, "llm_error": error, **diagnostics}

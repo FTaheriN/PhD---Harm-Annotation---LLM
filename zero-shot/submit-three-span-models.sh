@@ -19,14 +19,43 @@ HARM_CATEGORIES="${HARM_CATEGORIES:-$script_dir/code/prompts/harm_categories_mer
 # Change these three rows to select the models, images and GPU counts.
 # Format: Hugging Face model ID | SIF path | tensor parallel size
 # Format: model ID | SIF path | GPU count | constraint
+# models=(
+#     "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
+#     "Qwen/Qwen3-30B-A3B-Instruct-2507|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
+#     "Qwen/Qwen3.5-35B-A3B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
+#     "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
+#     "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+#     "google/gemma-4-31B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+# )
 models=(
-    "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-    "Qwen/Qwen3-30B-A3B-Instruct-2507|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-    "Qwen/Qwen3.5-35B-A3B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
-    "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
-    "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
-    "google/gemma-4-31B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+    "Qwen/Qwen3.5-2B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
+    "Qwen/Qwen3.5-9B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
+    "google/gemma-4-E2B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
 )
+
+# Set SPAN_THINKING=1 for the separate reasoning comparison.
+export SPAN_THINKING="${SPAN_THINKING:-0}"
+case "$SPAN_THINKING" in
+    0) default_max_tokens=2048 ;;
+    1)
+        default_max_tokens=4096
+        models=(
+            "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
+            "google/gemma-4-31B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+            "google/gemma-4-12B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg4"
+            "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$script_dir/vllm-0.25.1.sif}|1|dlg5"
+            "Qwen/Qwen3-30B-A3B-Thinking-2507|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg5"
+            "Qwen/Qwen3.5-9B|${QWEN_IMAGE:-$script_dir/vllm-0.17.1.sif}|1|dlg4"
+        )
+        ;;
+    *) echo "SPAN_THINKING must be 0 or 1." >&2; exit 2 ;;
+esac
+export SPAN_MAX_TOKENS="${SPAN_MAX_TOKENS:-$default_max_tokens}"
+if [[ ! "$SPAN_MAX_TOKENS" =~ ^[1-9][0-9]*$ || ! "$MAX_MODEL_LEN" =~ ^[1-9][0-9]*$ ]] ||
+   (( SPAN_MAX_TOKENS >= MAX_MODEL_LEN )); then
+    echo "SPAN_MAX_TOKENS must be a positive integer below MAX_MODEL_LEN." >&2
+    exit 2
+fi
 
 dry_run=false
 if [[ "${1:-}" == --dry-run ]]; then
