@@ -224,7 +224,7 @@ class LLMClassifier:
                 extra_body["chat_template_kwargs"] = {"enable_thinking": True}
             elif self.model.startswith(("Qwen3.5-", "Qwen3.6-")):
                 extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-            max_tokens = int(os.environ.get("SPAN_MAX_TOKENS", max_tokens))
+            max_tokens = int(max_tokens) #int(os.environ.get("SPAN_MAX_TOKENS", max_tokens))
         else:
             extra_body = {
                 "guided_json": schema,
@@ -254,14 +254,19 @@ class LLMClassifier:
         diagnostics = {}
         raw = None
 
+        max_tokens = int(os.environ.get("SPAN_MAX_TOKENS", "2048"))
+        retry_ceiling = int(os.environ.get("SPAN_RETRY_MAX_TOKENS", str(max_tokens)))
+        context_limit = int(os.environ.get("MAX_MODEL_LEN", "8192"))
+
         for attempt in range(self.max_retries):
             raw = None
+            response = None
             diagnostics = {"finish_reason": None, "completion_tokens": None, "reasoning_present": None}
             try:
                 response = self._request_completion(
                     [{"role": "user", "content": prompt}],
                     SpanAnnotationResponse.model_json_schema(),
-                    2048,
+                    max_tokens,
                     span_mode=True,
                 )
                 choice = response.choices[0]
@@ -304,6 +309,18 @@ class LLMClassifier:
                 else:
                     error = type(exc).__name__
                 if attempt + 1 < self.max_retries:
+                    if diagnostics["finish_reason"] == "length":
+                        usage = getattr(response, "usage", None)
+                        prompt_tokens = getattr(usage, "prompt_tokens", None)
+                        if prompt_tokens is not None:
+                            next_budget = min(
+                                max_tokens + 2048,
+                                retry_ceiling,
+                                context_limit - prompt_tokens,
+                            )
+                            if next_budget > max_tokens:
+                                max_tokens = next_budget
+
                     time.sleep(self.retry_delay)
 
         return {"raw_output": raw, "annotations": None, "llm_error": error, **diagnostics}

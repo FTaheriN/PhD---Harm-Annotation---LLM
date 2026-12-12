@@ -166,3 +166,12 @@ for spec in "${models[@]}"; do
         "$batch_dir/span-inference.sbatch" \
         "$script_dir" "$dataset" "$batch_dir" "$model" "$image" "$gpus" "${retry_arg[@]}"
 done
+
+
+
+# bash zero-shot/submit-three-span-models.sh \
+#   --dry-run --resume-with-errors "$PREDICTIONS" --time=08:00:00
+# --retry-length
+# SPAN_MAX_TOKENS=4096 SPAN_RETRY_MAX_TOKENS=8192 MAX_MODEL_LEN=12288 \
+#   bash zero-shot/submit-three-span-models.sh \
+#   --resume-with-errors "$_PREDICTIONS" --time=10:00:00

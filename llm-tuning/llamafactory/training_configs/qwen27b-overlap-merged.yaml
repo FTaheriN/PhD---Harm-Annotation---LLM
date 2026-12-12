@@ -1,0 +1,49 @@
+preparation:
+  include_thread_context: false
+  instruction_path: /scratch/punim0478/fatitaheri/llm-serving/llm-tuning/llamafactory/prompts/span-annot.txt
+  categories_path: /scratch/punim0478/fatitaheri/llm-serving/llm-tuning/llamafactory/prompts/harm_categories_merged.txt
+
+training:
+  model_name_or_path: Qwen/Qwen3.5-27B
+  template: qwen3_5_nothink
+  cutoff_len: 2048
+
+  finetuning_type: lora
+  lora_rank: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  lora_target: q_proj,k_proj,v_proj,o_proj
+
+  quantization_bit: 8
+  quantization_method: bitsandbytes
+  bf16: true
+  gradient_checkpointing: true
+  per_device_train_batch_size: 1
+  per_device_eval_batch_size: 1
+  gradient_accumulation_steps: 8
+  
+  learning_rate: 0.0001
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.03
+  num_train_epochs: 5
+  max_steps: -1
+  resume_from_checkpoint: null
+  adapter_name_or_path: null
+  seed: 42
+
+evaluation:
+  # gold_paths:
+  #   train: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/train.json
+  #   validation: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/validation.json
+  #   test: /data/gpfs/projects/punim0478/fatitaheri/annotations/data/harm_consensus_5_seed34_piiAgg_split_42/test.json
+  text_column: content
+  span_column: results
+  gold_category_field: mapped_category
+  gold_offset_unit: utf16
+
+
+spartan:
+  check_lengths: true
+  epoch_limit: null
+  final_limit: null
+  max_new_tokens: 1024

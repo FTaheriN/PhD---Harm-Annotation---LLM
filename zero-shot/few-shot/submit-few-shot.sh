@@ -11,7 +11,7 @@ project_dir="$(dirname -- "$zero_shot_dir")"
 # Model ID | SIF image | GPU count / tensor parallel size | Slurm constraint
 models=(
     "Qwen/Qwen3.5-27B|${QWEN_IMAGE:-$zero_shot_dir/vllm-0.17.1.sif}|1|dlg5"
-    "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$zero_shot_dir/vllm-0.25.1.sif}|1|dlg5"
+    # "google/gemma-4-26B-A4B-it|${GEMMA_IMAGE:-$zero_shot_dir/vllm-0.25.1.sif}|1|dlg5"
 )
 RESULTS_ROOT="${RESULTS_ROOT:-/scratch/punim0478/fatitaheri/few-shot-results}"
 INSTRUCTION_PROMPT="${INSTRUCTION_PROMPT:-$zero_shot_dir/code/prompts/span_harm_category_prompt.txt}"
